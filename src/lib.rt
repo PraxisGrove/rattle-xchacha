@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-xchacha`: Pure-Rattle `HChaCha20` & `XChaCha20-Poly1305` (192-bit Extended-Nonce AEAD).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `hchacha20(key, nonce16) -> [u8; 32]` per `draft-irtf-cfrg-xchacha` §2.2
+//! - Self-contained RFC 8439 `ChaCha20` & 130-bit `Poly1305` MAC
+//! - `seal_xchacha20_poly1305` and constant-time `open_xchacha20_poly1305` using 24-byte random nonces.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[inline]
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]); s[d] ^= s[a]; s[d] = s[d].rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]); s[b] ^= s[c]; s[b] = s[b].rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]); s[d] ^= s[a]; s[d] = s[d].rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]); s[b] ^= s[c]; s[b] = s[b].rotate_left(7);
+}
+
+fn chacha_rounds(state: &mut [u32; 16]) {
+    for _ in 0..10 {
+        quarter_round(state, 0, 4, 8, 12);
+        quarter_round(state, 1, 5, 9, 13);
+        quarter_round(state, 2, 6, 10, 14);
+        quarter_round(state, 3, 7, 11, 15);
+        quarter_round(state, 0, 5, 10, 15);
+        quarter_round(state, 1, 6, 11, 12);
+        quarter_round(state, 2, 7, 8, 13);
+        quarter_round(state, 3, 4, 9, 14);
+    }
+}
+
+fn rd32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Computes `HChaCha20(key, nonce16)` subkey per `draft-irtf-cfrg-xchacha` §2.2.
+pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    let mut st = [
+        0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574,
+        rd32(&key[0..4]), rd32(&key[4..8]), rd32(&key[8..12]), rd32(&key[12..16]),
+        rd32(&key[16..20]), rd32(&key[20..24]), rd32(&key[24..28]), rd32(&key[28..32]),
+        rd32(&nonce16[0..4]), rd32(&nonce16[4..8]), rd32(&nonce16[8..12]), rd32(&nonce16[12..16]),
+    ];
+    chacha_rounds(&mut st);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&st[i].to_le_bytes());
+        out[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&st[12 + i].to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce12: &[u8; 12]) -> [u8; 64] {
+    let init = [
+        0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574,
+        rd32(&key[0..4]), rd32(&key[4..8]), rd32(&key[8..12]), rd32(&key[12..16]),
+        rd32(&key[16..20]), rd32(&key[20..24]), rd32(&key[24..28]), rd32(&key[28..32]),
+        counter, rd32(&nonce12[0..4]), rd32(&nonce12[4..8]), rd32(&nonce12[8..12]),
+    ];
+    let mut st = init;
+    chacha_rounds(&mut st);
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&st[i].wrapping_add(init[i]).to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8; 32], mut counter: u32, nonce12: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(64) {
+        let ks = chacha20_block(key, counter, nonce12);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+// Self-contained RFC 8439 Poly1305
+const M26: u64 = (1u64 << 26) - 1;
+
+fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut r_b = [0u8; 16];
+    r_b.copy_from_slice(&key[..16]);
+    r_b[3] &= 15; r_b[7] &= 15; r_b[11] &= 15; r_b[15] &= 15;
+    r_b[4] &= 252; r_b[8] &= 252; r_b[12] &= 252;
+    let ru = u128::from_le_bytes(r_b);
+    let r = [
+        (ru & M26 as u128) as u64,
+        ((ru >> 26) & M26 as u128) as u64,
+        ((ru >> 52) & M26 as u128) as u64,
+        ((ru >> 78) & M26 as u128) as u64,
+        ((ru >> 104) & M26 as u128) as u64,
+    ];
+    let mut s_b = [0u8; 16];
+    s_b.copy_from_slice(&key[16..32]);
+    let s = u128::from_le_bytes(s_b);
+    let mut h = [0u64; 5];
+
+    for chunk in msg.chunks(16) {
+        let mut p = [0u8; 17];
+        p[..chunk.len()].copy_from_slice(chunk);
+        p[chunk.len()] = 1;
+        let lo = u128::from_le_bytes([
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+            p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
+        ]);
+        let hi_bit = if chunk.len() == 16 { 1u64 << 24 } else { (p[16] as u64) << 24 };
+        h[0] += (lo & M26 as u128) as u64;
+        h[1] += ((lo >> 26) & M26 as u128) as u64;
+        h[2] += ((lo >> 52) & M26 as u128) as u64;
+        h[3] += ((lo >> 78) & M26 as u128) as u64;
+        h[4] += ((lo >> 104) as u64) | hi_bit;
+
+        let mut d = [0u128; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let prod = (h[i] as u128) * (r[j] as u128);
+                if i + j < 5 { d[i + j] += prod; } else { d[i + j - 5] += prod * 5; }
+            }
+        }
+        let mut c = d[0] >> 26; h[0] = (d[0] & M26 as u128) as u64;
+        d[1] += c; c = d[1] >> 26; h[1] = (d[1] & M26 as u128) as u64;
+        d[2] += c; c = d[2] >> 26; h[2] = (d[2] & M26 as u128) as u64;
+        d[3] += c; c = d[3] >> 26; h[3] = (d[3] & M26 as u128) as u64;
+        d[4] += c; c = d[4] >> 26; h[4] = (d[4] & M26 as u128) as u64;
+        let h0 = (h[0] as u128) + c * 5;
+        h[0] = (h0 & M26 as u128) as u64;
+        h[1] += (h0 >> 26) as u64;
+    }
+
+    let mut c = h[1] >> 26; h[1] &= M26;
+    h[2] += c; c = h[2] >> 26; h[2] &= M26;
+    h[3] += c; c = h[3] >> 26; h[3] &= M26;
+    h[4] += c; c = h[4] >> 26; h[4] &= M26;
+    h[0] += c * 5; c = h[0] >> 26; h[0] &= M26;
+    h[1] += c;
+
+    let mut g = [h[0] + 5, h[1], h[2], h[3], h[4]];
+    let gc0 = g[0] >> 26; g[0] &= M26; g[1] += gc0;
+    let gc1 = g[1] >> 26; g[1] &= M26; g[2] += gc1;
+    let gc2 = g[2] >> 26; g[2] &= M26; g[3] += gc2;
+    let gc3 = g[3] >> 26; g[3] &= M26; g[4] += gc3;
+    let mask = 0u64.wrapping_sub(g[4] >> 26);
+    g[4] &= M26;
+    for i in 0..5 {
+        h[i] = (h[i] & !mask) | (g[i] & mask);
+    }
+    let acc = (h[0] as u128)
+        | ((h[1] as u128) << 26)
+        | ((h[2] as u128) << 52)
+        | ((h[3] as u128) << 78)
+        | ((h[4] as u128) << 104);
+    acc.wrapping_add(s).to_le_bytes()
+}
+
+fn aead_mac_input(aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let mut mac_in = Vec::with_capacity(aad.len() + ct.len() + 48);
+    mac_in.extend_from_slice(aad);
+    while mac_in.len() % 16 != 0 { mac_in.push(0); }
+    mac_in.extend_from_slice(ct);
+    while mac_in.len() % 16 != 0 { mac_in.push(0); }
+    mac_in.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    mac_in.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+    mac_in
+}
+
+fn derive_subkey_and_nonce(key: &[u8; 32], nonce24: &[u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let mut n16 = [0u8; 16];
+    n16.copy_from_slice(&nonce24[..16]);
+    let subkey = hchacha20(key, &n16);
+    let mut n12 = [0u8; 12];
+    n12[4..12].copy_from_slice(&nonce24[16..24]);
+    (subkey, n12)
+}
+
+/// Seals `plaintext` + `aad` under 32-byte `key` and 24-byte `nonce24`, returning `ciphertext || tag16`.
+pub fn seal_xchacha20_poly1305(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
+    let otk_blk = chacha20_block(&subkey, 0, &n12);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_blk[..32]);
+    let mut ct = chacha20_xor(&subkey, 1, &n12, plaintext);
+    let tag = poly1305(&otk, &aead_mac_input(aad, &ct));
+    ct.extend_from_slice(&tag);
+    ct
+}
+
+/// Opens `ciphertext || tag16` in constant time, returning `None` on any tamper or truncation.
+pub fn open_xchacha20_poly1305(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    if sealed.len() < 16 {
+        return None;
+    }
+    let ct = &sealed[..sealed.len() - 16];
+    let tag = &sealed[sealed.len() - 16..];
+    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
+    let otk_blk = chacha20_block(&subkey, 0, &n12);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_blk[..32]);
+    let expected = poly1305(&otk, &aead_mac_input(aad, ct));
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= expected[i] ^ tag[i];
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(chacha20_xor(&subkey, 1, &n12, ct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len() / 2);
+        for i in (0..b.len()).step_by(2) {
+            let hi = (b[i] as char).to_digit(16).unwrap() as u8;
+            let lo = (b[i + 1] as char).to_digit(16).unwrap() as u8;
+            out.push((hi << 4) | lo);
+        }
+        out
+    }
+
+    #[test]
+    fn hchacha20_cfrg_vector_and_xchacha20_poly1305_aead_roundtrip() {
+        let key: [u8; 32] = hex_decode(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        ).try_into().unwrap();
+        let n16: [u8; 16] = hex_decode("000000090000004a0000000031415927").try_into().unwrap();
+        let sub = hchacha20(&key, &n16);
+        assert_eq!(&sub[..16], hex_decode("82413b4227b27bfed30e42508a877d73").as_slice());
+
+        let n24 = [0x5au8; 24];
+        let pt = b"confidential-order-payload-with-192bit-nonce";
+        let aad = b"market:1:epoch:24";
+        let sealed = seal_xchacha20_poly1305(&key, &n24, aad, pt);
+        assert_eq!(open_xchacha20_poly1305(&key, &n24, aad, &sealed), Some(pt.to_vec()));
+        assert!(open_xchacha20_poly1305(&key, &n24, b"wrong-aad", &sealed).is_none());
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 1;
+        assert!(open_xchacha20_poly1305(&key, &n24, aad, &tampered).is_none());
+    }
+}
