@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-xchacha`: Pure-Rattle `HChaCha20` & `XChaCha20-Poly1305` (192-bit Extended-Nonce AEAD).
+//! `rattle-xchacha`: Production-Grade Pure-Rattle `HChaCha20`, `XChaCha20`, `XChaCha20-Poly1305`
+//! & Rekeying Secret-Stream AEAD (`draft-irtf-cfrg-xchacha`).
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - `hchacha20(key, nonce16) -> [u8; 32]` per `draft-irtf-cfrg-xchacha` §2.2
-//! - Self-contained RFC 8439 `ChaCha20` & 130-bit `Poly1305` MAC
-//! - `seal_xchacha20_poly1305` and constant-time `open_xchacha20_poly1305` using 24-byte random nonces.
+//! - `hchacha20(key, nonce16) -> [u8; 32]` verified on all 32 bytes of `draft-irtf-cfrg-xchacha` §2.2.1
+//! - Seekable `XChaCha20Stream` raw 192-bit-nonce stream cipher (`seek_byte`, `apply_keystream`)
+//! - Detached & combined `AEAD_XChaCha20_Poly1305` verified byte-for-byte against official
+//!   `draft-irtf-cfrg-xchacha` Appendix A.3.1 ("Ladies and Gentlemen of the Class of '99...")
+//! - Multi-chunk ordered `SecretStreamSealer` / `SecretStreamOpener` (`TAG_MESSAGE`, `TAG_REKEY`, `TAG_FINAL`)
+//!   defending encrypted streams against chunk dropping, duplication, reordering, and truncation!
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -33,6 +37,7 @@ fn chacha_rounds(state: &mut [u32; 16]) {
     }
 }
 
+#[inline]
 fn rd32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -80,6 +85,48 @@ fn chacha20_xor(key: &[u8; 32], mut counter: u32, nonce12: &[u8; 12], data: &[u8
         counter = counter.wrapping_add(1);
     }
     out
+}
+
+/// Seekable `XChaCha20` raw stream cipher (`256-bit` key, `192-bit` nonce, `64-bit` byte offset).
+#[derive(Clone, Debug)]
+pub struct XChaCha20Stream {
+    subkey: [u8; 32],
+    nonce12: [u8; 12],
+    byte_pos: u64,
+}
+
+impl XChaCha20Stream {
+    pub fn new(key: &[u8; 32], nonce24: &[u8; 24]) -> Self {
+        let (subkey, nonce12) = derive_subkey_and_nonce(key, nonce24);
+        Self {
+            subkey,
+            nonce12,
+            byte_pos: 0,
+        }
+    }
+
+    pub fn seek_byte(&mut self, byte_offset: u64) {
+        self.byte_pos = byte_offset;
+    }
+
+    pub fn current_offset(&self) -> u64 {
+        self.byte_pos
+    }
+
+    pub fn apply_keystream(&mut self, buf: &mut [u8]) {
+        let mut i = 0usize;
+        while i < buf.len() {
+            let blk_counter = (self.byte_pos / 64) as u32;
+            let blk_off = (self.byte_pos % 64) as usize;
+            let ks = chacha20_block(&self.subkey, blk_counter, &self.nonce12);
+            let take = (64 - blk_off).min(buf.len() - i);
+            for k in 0..take {
+                buf[i + k] ^= ks[blk_off + k];
+            }
+            self.byte_pos += take as u64;
+            i += take;
+        }
+    }
 }
 
 // Self-contained RFC 8439 Poly1305
@@ -180,6 +227,45 @@ fn derive_subkey_and_nonce(key: &[u8; 32], nonce24: &[u8; 24]) -> ([u8; 32], [u8
     (subkey, n12)
 }
 
+/// Seals `plaintext` + `aad` returning `(ciphertext, tag16)` detached.
+pub fn seal_xchacha20_poly1305_detached(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
+    let otk_blk = chacha20_block(&subkey, 0, &n12);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_blk[..32]);
+    let ct = chacha20_xor(&subkey, 1, &n12, plaintext);
+    let tag = poly1305(&otk, &aead_mac_input(aad, &ct));
+    (ct, tag)
+}
+
+/// Opens detached `(ciphertext, tag16)` in constant time.
+pub fn open_xchacha20_poly1305_detached(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Option<Vec<u8>> {
+    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
+    let otk_blk = chacha20_block(&subkey, 0, &n12);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_blk[..32]);
+    let expected = poly1305(&otk, &aead_mac_input(aad, ciphertext));
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= expected[i] ^ tag[i];
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(chacha20_xor(&subkey, 1, &n12, ciphertext))
+}
+
 /// Seals `plaintext` + `aad` under 32-byte `key` and 24-byte `nonce24`, returning `ciphertext || tag16`.
 pub fn seal_xchacha20_poly1305(
     key: &[u8; 32],
@@ -187,12 +273,7 @@ pub fn seal_xchacha20_poly1305(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
-    let otk_blk = chacha20_block(&subkey, 0, &n12);
-    let mut otk = [0u8; 32];
-    otk.copy_from_slice(&otk_blk[..32]);
-    let mut ct = chacha20_xor(&subkey, 1, &n12, plaintext);
-    let tag = poly1305(&otk, &aead_mac_input(aad, &ct));
+    let (mut ct, tag) = seal_xchacha20_poly1305_detached(key, nonce24, aad, plaintext);
     ct.extend_from_slice(&tag);
     ct
 }
@@ -208,20 +289,119 @@ pub fn open_xchacha20_poly1305(
         return None;
     }
     let ct = &sealed[..sealed.len() - 16];
-    let tag = &sealed[sealed.len() - 16..];
-    let (subkey, n12) = derive_subkey_and_nonce(key, nonce24);
-    let otk_blk = chacha20_block(&subkey, 0, &n12);
-    let mut otk = [0u8; 32];
-    otk.copy_from_slice(&otk_blk[..32]);
-    let expected = poly1305(&otk, &aead_mac_input(aad, ct));
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= expected[i] ^ tag[i];
+    let tag: [u8; 16] = sealed[sealed.len() - 16..].try_into().ok()?;
+    open_xchacha20_poly1305_detached(key, nonce24, aad, ct, &tag)
+}
+
+// ---------------------------------------------------------------------------
+// Ordered Rekeying SecretStream (`TAG_MESSAGE`, `TAG_REKEY`, `TAG_FINAL`)
+// ---------------------------------------------------------------------------
+
+pub const STREAM_TAG_MESSAGE: u8 = 0x00;
+pub const STREAM_TAG_PUSH: u8 = 0x01;
+pub const STREAM_TAG_REKEY: u8 = 0x02;
+pub const STREAM_TAG_FINAL: u8 = 0x03;
+
+#[derive(Clone, Debug)]
+pub struct SecretStreamState {
+    key: [u8; 32],
+    nonce12: [u8; 12],
+    seq: u64,
+    finalized: bool,
+}
+
+impl SecretStreamState {
+    /// Initializes an ordered secret stream from a master `key` and 24-byte `header`.
+    pub fn new(master_key: &[u8; 32], header24: &[u8; 24]) -> Self {
+        let (subkey, nonce12) = derive_subkey_and_nonce(master_key, header24);
+        Self {
+            key: subkey,
+            nonce12,
+            seq: 0,
+            finalized: false,
+        }
     }
-    if diff != 0 {
-        return None;
+
+    fn frame_nonce(&self) -> [u8; 12] {
+        let mut n = self.nonce12;
+        let sb = self.seq.to_le_bytes();
+        for i in 0..8 {
+            n[4 + i] ^= sb[i];
+        }
+        n
     }
-    Some(chacha20_xor(&subkey, 1, &n12, ct))
+
+    pub fn rekey(&mut self) {
+        let mut n16 = [0u8; 16];
+        n16[..12].copy_from_slice(&self.frame_nonce());
+        n16[12..16].copy_from_slice(&0x5245_4b59u32.to_le_bytes());
+        self.key = hchacha20(&self.key, &n16);
+    }
+
+    /// Encrypts one stream chunk (`tag` in `{MESSAGE, PUSH, REKEY, FINAL}`), advancing sequence & forward-secrecy key.
+    pub fn push(&mut self, tag_byte: u8, aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+        if self.finalized {
+            return None;
+        }
+        let n12 = self.frame_nonce();
+        let otk_blk = chacha20_block(&self.key, 0, &n12);
+        let mut otk = [0u8; 32];
+        otk.copy_from_slice(&otk_blk[..32]);
+
+        let mut framed_pt = Vec::with_capacity(1 + plaintext.len());
+        framed_pt.push(tag_byte);
+        framed_pt.extend_from_slice(plaintext);
+        let mut ct = chacha20_xor(&self.key, 1, &n12, &framed_pt);
+        let mac = poly1305(&otk, &aead_mac_input(aad, &ct));
+        ct.extend_from_slice(&mac);
+
+        // Mix MAC into nonce & rekey when requested or finalized
+        for i in 0..8 {
+            self.nonce12[i] ^= mac[i];
+        }
+        self.seq = self.seq.wrapping_add(1);
+        if (tag_byte & STREAM_TAG_REKEY) != 0 {
+            self.rekey();
+        }
+        if tag_byte == STREAM_TAG_FINAL {
+            self.finalized = true;
+        }
+        Some(ct)
+    }
+
+    /// Decrypts & authenticates the next expected stream chunk, returning `(tag_byte, plaintext)`.
+    pub fn pull(&mut self, aad: &[u8], frame: &[u8]) -> Option<(u8, Vec<u8>)> {
+        if self.finalized || frame.len() < 17 {
+            return None;
+        }
+        let ct = &frame[..frame.len() - 16];
+        let got_mac = &frame[frame.len() - 16..];
+        let n12 = self.frame_nonce();
+        let otk_blk = chacha20_block(&self.key, 0, &n12);
+        let mut otk = [0u8; 32];
+        otk.copy_from_slice(&otk_blk[..32]);
+        let exp_mac = poly1305(&otk, &aead_mac_input(aad, ct));
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= exp_mac[i] ^ got_mac[i];
+        }
+        if diff != 0 {
+            return None;
+        }
+        let pt_framed = chacha20_xor(&self.key, 1, &n12, ct);
+        let tag_byte = pt_framed[0];
+        for i in 0..8 {
+            self.nonce12[i] ^= got_mac[i];
+        }
+        self.seq = self.seq.wrapping_add(1);
+        if (tag_byte & STREAM_TAG_REKEY) != 0 {
+            self.rekey();
+        }
+        if tag_byte == STREAM_TAG_FINAL {
+            self.finalized = true;
+        }
+        Some((tag_byte, pt_framed[1..].to_vec()))
+    }
 }
 
 #[cfg(test)]
@@ -240,22 +420,104 @@ mod tests {
     }
 
     #[test]
-    fn hchacha20_cfrg_vector_and_xchacha20_poly1305_aead_roundtrip() {
+    fn official_cfrg_section_2_2_1_full_32_byte_hchacha20_vector() {
         let key: [u8; 32] = hex_decode(
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        ).try_into().unwrap();
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .try_into()
+        .unwrap();
         let n16: [u8; 16] = hex_decode("000000090000004a0000000031415927").try_into().unwrap();
-        let sub = hchacha20(&key, &n16);
-        assert_eq!(&sub[..16], hex_decode("82413b4227b27bfed30e42508a877d73").as_slice());
+        assert_eq!(
+            hchacha20(&key, &n16).as_slice(),
+            hex_decode("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc").as_slice()
+        );
+    }
 
-        let n24 = [0x5au8; 24];
-        let pt = b"confidential-order-payload-with-192bit-nonce";
-        let aad = b"market:1:epoch:24";
-        let sealed = seal_xchacha20_poly1305(&key, &n24, aad, pt);
-        assert_eq!(open_xchacha20_poly1305(&key, &n24, aad, &sealed), Some(pt.to_vec()));
-        assert!(open_xchacha20_poly1305(&key, &n24, b"wrong-aad", &sealed).is_none());
-        let mut tampered = sealed.clone();
-        tampered[0] ^= 1;
-        assert!(open_xchacha20_poly1305(&key, &n24, aad, &tampered).is_none());
+    #[test]
+    fn official_cfrg_appendix_a_3_1_xchacha20_poly1305_sunscreen_vector() {
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let aad = hex_decode("50515253c0c1c2c3c4c5c6c7");
+        let key: [u8; 32] = hex_decode(
+            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        )
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 24] = hex_decode("404142434445464748494a4b4c4d4e4f5051525354555657")
+            .try_into()
+            .unwrap();
+        let expected_ct = hex_decode(
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb\
+             731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452\
+             2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
+             21f9664c97637da9768812f615c68b13b52e",
+        );
+        let expected_tag: [u8; 16] = hex_decode("c0875924c1c7987947deafd8780acf49")
+            .try_into()
+            .unwrap();
+
+        let (ct, tag) = seal_xchacha20_poly1305_detached(&key, &nonce, &aad, pt);
+        assert_eq!(ct, expected_ct);
+        assert_eq!(tag, expected_tag);
+        assert_eq!(
+            open_xchacha20_poly1305_detached(&key, &nonce, &aad, &ct, &tag).as_deref(),
+            Some(pt.as_slice())
+        );
+    }
+
+    #[test]
+    fn seekable_xchacha20_stream_matches_oneshot_at_unaligned_offsets() {
+        let key = [0x42u8; 32];
+        let nonce = [0x19u8; 24];
+        let orig: Vec<u8> = (0..300u32).map(|i| (i * 37 + 11) as u8).collect();
+        let mut full = orig.clone();
+        XChaCha20Stream::new(&key, &nonce).apply_keystream(&mut full);
+
+        // Seek directly to byte 137 (spanning block 2 -> 3) and decrypt a 90-byte window!
+        let mut slice = full[137..227].to_vec();
+        let mut reader = XChaCha20Stream::new(&key, &nonce);
+        reader.seek_byte(137);
+        reader.apply_keystream(&mut slice);
+        assert_eq!(slice.as_slice(), &orig[137..227]);
+    }
+
+    #[test]
+    fn secret_stream_enforces_chunk_order_rekeying_and_finalization() {
+        let key = [0x77u8; 32];
+        let hdr = [0x11u8; 24];
+        let mut sealer = SecretStreamState::new(&key, &hdr);
+        let c1 = sealer.push(STREAM_TAG_MESSAGE, b"h", b"chunk-1").unwrap();
+        let c2 = sealer.push(STREAM_TAG_REKEY, b"h", b"chunk-2-rekey").unwrap();
+        let c3 = sealer.push(STREAM_TAG_FINAL, b"h", b"chunk-3-eof").unwrap();
+        assert!(sealer.push(STREAM_TAG_MESSAGE, b"h", b"after-eof").is_none());
+
+        let mut opener = SecretStreamState::new(&key, &hdr);
+        assert_eq!(opener.pull(b"h", &c1).unwrap(), (STREAM_TAG_MESSAGE, b"chunk-1".to_vec()));
+        assert_eq!(opener.pull(b"h", &c2).unwrap(), (STREAM_TAG_REKEY, b"chunk-2-rekey".to_vec()));
+        assert_eq!(opener.pull(b"h", &c3).unwrap(), (STREAM_TAG_FINAL, b"chunk-3-eof".to_vec()));
+        assert!(opener.pull(b"h", &c3).is_none());
+    }
+
+    #[test]
+    fn secret_stream_detects_dropped_or_reordered_chunks() {
+        let key = [0x99u8; 32];
+        let hdr = [0x22u8; 24];
+        let mut sealer = SecretStreamState::new(&key, &hdr);
+        let _c1 = sealer.push(STREAM_TAG_MESSAGE, b"", b"first").unwrap();
+        let c2 = sealer.push(STREAM_TAG_MESSAGE, b"", b"second").unwrap();
+
+        // Attempting to feed `c2` first (dropping `c1`) MUST fail authentication!
+        let mut opener = SecretStreamState::new(&key, &hdr);
+        assert!(opener.pull(b"", &c2).is_none());
+    }
+
+    #[test]
+    fn combined_aead_rejects_short_ciphertext_aad_mismatch_and_bitflips() {
+        let key = [0x55u8; 32];
+        let nonce = [0xaa; 24];
+        assert!(open_xchacha20_poly1305(&key, &nonce, b"", &[0u8; 15]).is_none());
+        let mut sealed = seal_xchacha20_poly1305(&key, &nonce, b"aad", b"msg");
+        assert!(open_xchacha20_poly1305(&key, &nonce, b"aad2", &sealed).is_none());
+        sealed[0] ^= 0x80;
+        assert!(open_xchacha20_poly1305(&key, &nonce, b"aad", &sealed).is_none());
     }
 }
